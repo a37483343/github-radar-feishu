@@ -2,9 +2,9 @@ name: GitHub Trending Bot
 
 on:
   schedule:
-    # 每天早晚各推送一次（北京时间 08:15 早报 / 20:15 晚报）
-    - cron: '15 0 * * *'
-    - cron: '15 12 * * *'
+    # 每天早晚各推送一次（北京时间约 08:37 早报 / 20:37 晚报，避开 GitHub 整点/一刻钟高峰拥堵）
+    - cron: '37 0 * * *'
+    - cron: '37 12 * * *'
 
   # 支持在 GitHub 页面一键手动触发，并可一键选择免费模型
   workflow_dispatch:

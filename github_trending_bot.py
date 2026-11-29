@@ -893,7 +893,7 @@ class AgentSkillsBeautifier:
                 "config": {"wide_screen_mode": True, "enable_forward": True},
                 "header": {
                     "title": {"tag": "plain_text", "content": f"GitHub 开源{meta['label']} · 今日飙升榜"},
-                    "subtitle": {"tag": "plain_text", "content": f"{now.strftime('%Y-%m-%d %H:%M')} · 早晚 08:15 / 20:15 自动推送"},
+                    "subtitle": {"tag": "plain_text", "content": f"{now.strftime('%Y-%m-%d %H:%M')} · 每天早晚自动推送"},
                     "template": meta["trending_color"],
                     "text_tag_list": [{
                         "tag": "text_tag",
