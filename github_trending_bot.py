@@ -203,7 +203,7 @@ def escape_md(text):
     return text
 
 
-def days_ago_label(created_at_iso):
+def days_ago_label(created_at_iso, short=False):
     """将 ISO 时间转换为可读的发布时间标签"""
     if not created_at_iso:
         return ""
@@ -211,12 +211,25 @@ def days_ago_label(created_at_iso):
         dt = datetime.fromisoformat(created_at_iso.replace("Z", "+00:00")).astimezone(BEIJING_TZ)
         delta_days = (beijing_now().date() - dt.date()).days
         if delta_days <= 0:
-            return f"今天发布 ({dt.strftime('%m-%d')})"
+            return "今天发布" if short else f"今天发布 ({dt.strftime('%m-%d')})"
         if delta_days == 1:
-            return f"昨天发布 ({dt.strftime('%m-%d')})"
-        return f"{delta_days} 天前发布 ({dt.strftime('%m-%d')})"
+            return "昨天发布" if short else f"昨天发布 ({dt.strftime('%m-%d')})"
+        if short:
+            return f"{delta_days}天前"
+        return f"{delta_days} 天前 ({dt.strftime('%Y-%m-%d')})"
     except Exception:
         return created_at_iso[:10]
+
+
+def repo_age_days(created_at_iso):
+    """返回仓库创建至今的天数，无法解析时返回 None"""
+    if not created_at_iso:
+        return None
+    try:
+        dt = datetime.fromisoformat(created_at_iso.replace("Z", "+00:00")).astimezone(BEIJING_TZ)
+        return max(0, (beijing_now().date() - dt.date()).days)
+    except Exception:
+        return None
 
 
 # ==============================================================================
@@ -823,7 +836,7 @@ class AgentSkillsBeautifier:
         top_gainer_short = top_gainer["name"].split("/")[-1][:16]
 
         elements = [
-            # 顶部 3 列精简指标卡（浅灰底、主次分明、无杂乱 emoji）
+            # 顶部 2 列精简概览（适配手机窄屏，不挤压换行）
             {
                 "tag": "column_set",
                 "flex_mode": "bisect",
@@ -837,7 +850,7 @@ class AgentSkillsBeautifier:
                         "vertical_align": "center",
                         "elements": [{
                             "tag": "markdown",
-                            "content": f"<font color='grey'>本期精选</font>\n**{len(trending_repos)}** 热榜 · **{len(new_repos)}** 新星",
+                            "content": f"<font color='grey'>今日涨星王</font>\n<font color='orange'>**+{top_gainer['formatted_today_stars']}**</font>  {top_gainer_short}",
                         }],
                     },
                     {
@@ -847,17 +860,7 @@ class AgentSkillsBeautifier:
                         "vertical_align": "center",
                         "elements": [{
                             "tag": "markdown",
-                            "content": f"<font color='grey'>今日涨星王</font>\n<font color='orange'>**+{top_gainer['formatted_today_stars']}**</font>  <font color='grey'>{top_gainer_short}</font>",
-                        }],
-                    },
-                    {
-                        "tag": "column",
-                        "width": "weighted",
-                        "weight": 1,
-                        "vertical_align": "center",
-                        "elements": [{
-                            "tag": "markdown",
-                            "content": f"<font color='grey'>今日热词</font>\n**{overview.get('hot_keywords', '开源趋势')}**",
+                            "content": f"<font color='grey'>本期热词</font>\n**{overview.get('hot_keywords', '开源趋势')}**",
                         }],
                     },
                 ],
@@ -867,7 +870,7 @@ class AgentSkillsBeautifier:
         if overview.get("trend_summary"):
             elements.append({
                 "tag": "markdown",
-                "content": f"> <font color='grey'>本期风向｜</font>{overview['trend_summary']}",
+                "content": f"> <font color='grey'>风向｜</font>{overview['trend_summary']}",
             })
 
         elements.append({"tag": "hr"})
@@ -878,10 +881,10 @@ class AgentSkillsBeautifier:
             if idx < len(trending_repos):
                 elements.append({"tag": "hr"})
 
-        # 底部双按钮并排
+        # 底部双按钮并排（简短文案适配手机屏）
         elements.append(self._build_button_row([
-            ("查看 GitHub Trending 原榜", "https://github.com/trending", "primary"),
-            ("打开 Trendshift 实时榜", "https://trendshift.io", "default"),
+            ("GitHub 原榜", "https://github.com/trending", "primary"),
+            ("Trendshift 实时榜", "https://trendshift.io", "default"),
         ]))
 
         elements.append(self._build_footer_markdown(now, model_info))
@@ -934,8 +937,8 @@ class AgentSkillsBeautifier:
                 elements.append({"tag": "hr"})
 
         elements.append(self._build_button_row([
-            (f"探索更多近 {NEW_REPOS_DAYS} 天新仓库", search_url, "primary"),
-            ("Show HN 极客首发", "https://news.ycombinator.com/show", "default"),
+            (f"近 {NEW_REPOS_DAYS} 天全部新星", search_url, "primary"),
+            ("Show HN 首发", "https://news.ycombinator.com/show", "default"),
         ]))
 
         elements.append(self._build_footer_markdown(now, model_info))
@@ -964,7 +967,7 @@ class AgentSkillsBeautifier:
         }
 
     def _build_repo_elements(self, repo, index, is_new_section=False):
-        """构建单个项目的极简杂志风组件块：左右双列标题行 + 一句话摘要 + 灰字元信息 + 折叠亮点面板"""
+        """移动端优先的单列垂直排版：彻底避免手机端分列挤压换行，桌面与手机同样清爽"""
         ai = repo.get("ai_analysis") or {}
         category = escape_md(ai.get("category") or repo.get("language") or "开源").replace("<", "").replace(">", "")
         one_liner = ai.get("one_liner") or ai.get("chinese_description") or repo.get("description") or "暂无简介"
@@ -978,67 +981,59 @@ class AgentSkillsBeautifier:
         rank_color = "orange" if index <= 3 else "grey"
         tag_color = self._tag_color(category)
 
-        # 右侧核心数据（右对齐，高亮涨星）
-        if is_new_section:
-            right_stats = f"**{repo['formatted_stars']}** ★  <font color='green'>**+{repo['formatted_today_stars']}/日**</font>"
-        elif repo.get("today_stars", 0) > 0:
-            right_stats = f"**{repo['formatted_stars']}** ★  <font color='green'>**+{repo['formatted_today_stars']}**</font>"
-        else:
-            right_stats = f"**{repo['formatted_stars']}** ★"
+        # 第一行：排名 + 仓库直达链接 + 原生彩色胶囊标签（全宽展示，绝不挤压）
+        title_line = (
+            f"<font color='{rank_color}'>**{rank_str}**</font>  "
+            f"**[{repo['name']}]({repo['url']})**  "
+            f"<text_tag color='{tag_color}'>{category}</text_tag>"
+        )
 
-        # 灰色次要元信息（清爽无杂乱图标）
-        meta_parts = [lang]
-        if repo.get("created_label"):
-            meta_parts.append(repo["created_label"])
-        if repo.get("forks", 0) > 0:
-            meta_parts.append(f"Fork {repo.get('formatted_forks', format_stars(repo['forks']))}")
-        meta_line = f"<font color='grey'>{' · '.join(meta_parts)} · </font>[Star 曲线]({star_history_url})"
+        # 第二行：极简一行指标（确保手机单行展示不折行）
+        age_days = repo_age_days(repo.get("created_at", ""))
+        short_age = days_ago_label(repo.get("created_at", ""), short=True)
+
+        primary_stats = [f"**{repo['formatted_stars']}** ★"]
+        secondary_stats = []
+        if is_new_section:
+            primary_stats.append(f"<font color='green'>**+{repo['formatted_today_stars']}/日**</font>")
+            if short_age:
+                secondary_stats.append(f"<font color='grey'>{short_age}</font>")
+        else:
+            if repo.get("today_stars", 0) > 0:
+                primary_stats.append(f"<font color='green'>**+{repo['formatted_today_stars']} 今日**</font>")
+            # 仅对 30 天内的新项目展示新发布标识，避免出现“854天前发布”挤爆手机屏
+            if age_days is not None and age_days <= 30 and short_age:
+                secondary_stats.append(f"<font color='orange'>{short_age}</font>")
+
+        secondary_stats.append(f"<font color='grey'>{lang}</font>")
+        secondary_stats.append(f"[趋势]({star_history_url})")
+        stats_line = (
+            "  ".join(primary_stats)
+            + "  <font color='grey'>·</font>  "
+            + " <font color='grey'>·</font> ".join(secondary_stats)
+        )
 
         block_elements = [
-            # 第一行：左侧 排名 + 项目名 + 彩色胶囊标签；右侧 Star + 涨星
-            {
-                "tag": "column_set",
-                "flex_mode": "none",
-                "background_style": "default",
-                "horizontal_spacing": "8px",
-                "columns": [
-                    {
-                        "tag": "column",
-                        "width": "weighted",
-                        "weight": 7,
-                        "vertical_align": "center",
-                        "elements": [{
-                            "tag": "markdown",
-                            "content": f"<font color='{rank_color}'>**{rank_str}**</font>  **[{repo['name']}]({repo['url']})**  <text_tag color='{tag_color}'>{category}</text_tag>",
-                        }],
-                    },
-                    {
-                        "tag": "column",
-                        "width": "weighted",
-                        "weight": 3,
-                        "vertical_align": "center",
-                        "horizontal_align": "right",
-                        "elements": [{
-                            "tag": "markdown",
-                            "text_align": "right",
-                            "content": right_stats,
-                        }],
-                    },
-                ],
-            },
-            # 第二行：核心一句话摘要 + 灰色元信息（视觉主次清晰）
             {
                 "tag": "markdown",
-                "content": f"{one_liner}\n{meta_line}",
+                "content": f"{title_line}\n{stats_line}\n{one_liner}",
             },
         ]
 
-        # 第三行：可折叠亮点详情面板（默认收起，保持主视图极其清爽；感兴趣一键展开）
+        # 折叠面板：收纳深度亮点、适用人群与次要元信息（Fork、精确创建日期）
         detail_lines = []
         for hl in highlights[:2]:
             detail_lines.append(f"• {hl}")
+
+        extra_meta = []
         if audience:
-            detail_lines.append(f"<font color='grey'>适用人群：{audience}</font>")
+            extra_meta.append(f"适用：{audience}")
+        if repo.get("forks", 0) > 0:
+            extra_meta.append(f"Fork {repo.get('formatted_forks', format_stars(repo['forks']))}")
+        if repo.get("created_at"):
+            extra_meta.append(f"创建于 {repo['created_at'][:10]}")
+        if extra_meta:
+            detail_lines.append(f"<font color='grey'>{' · '.join(extra_meta)}</font>")
 
         if detail_lines:
             block_elements.append({
