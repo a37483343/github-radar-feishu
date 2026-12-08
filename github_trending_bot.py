@@ -57,8 +57,15 @@ GITHUB_SINCE = os.getenv("GITHUB_SINCE", "daily")
 GITHUB_LANGUAGE = os.getenv("GITHUB_LANGUAGE", "").strip()
 TRENDING_LIMIT = int(os.getenv("TRENDING_LIMIT", "6"))
 NEW_REPOS_LIMIT = int(os.getenv("NEW_REPOS_LIMIT", "5"))
-NEW_REPOS_DAYS = int(os.getenv("NEW_REPOS_DAYS", "7"))
-NEW_REPOS_MIN_STARS = int(os.getenv("NEW_REPOS_MIN_STARS", "30"))
+NEW_REPOS_DAYS = int(os.getenv("NEW_REPOS_DAYS", "30"))
+FRESH_REPOS_DAYS = int(os.getenv("FRESH_REPOS_DAYS", "7"))
+FRESH_REPOS_MIN_STARS = int(os.getenv("FRESH_REPOS_MIN_STARS", "50"))
+NEW_REPOS_MIN_STARS = int(os.getenv("NEW_REPOS_MIN_STARS", "300"))
+MIN_FORKS_QUALITY = int(os.getenv("MIN_FORKS_QUALITY", "5"))
+
+# 48 小时智能去重配置（避免连续几天刷屏同一批仓库，但若持续暴涨会再次提醒）
+HISTORY_FILE = os.getenv("HISTORY_FILE", ".cache/pushed_history.json")
+DEDUP_HOURS = int(os.getenv("DEDUP_HOURS", "48"))
 
 # 爬虫与并发配置
 REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "30"))
@@ -232,8 +239,83 @@ def repo_age_days(created_at_iso):
         return None
 
 
+def load_push_history(path=HISTORY_FILE):
+    """读取近期已推送记录，自动清理超过 72 小时的旧条目"""
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {}
+        now_ts = time.time()
+        return {
+            k.lower(): v
+            for k, v in data.items()
+            if isinstance(v, dict) and now_ts - float(v.get("ts", 0)) <= 72 * 3600
+        }
+    except Exception as e:
+        log(f"读取去重历史失败（将忽略）：{str(e)}", "DEBUG")
+        return {}
+
+
+def save_push_history(history, repos, path=HISTORY_FILE):
+    """保存本次推送记录，用于下次 48 小时智能去重"""
+    if not path:
+        return
+    try:
+        now_ts = time.time()
+        updated = {
+            k.lower(): v
+            for k, v in (history or {}).items()
+            if isinstance(v, dict) and now_ts - float(v.get("ts", 0)) <= 72 * 3600
+        }
+        for r in repos:
+            key = r["name"].lower()
+            updated[key] = {"ts": now_ts, "stars": int(r.get("stars", 0))}
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(updated, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        log(f"保存去重历史失败（不影响推送）：{str(e)}", "DEBUG")
+
+
+def select_with_dedup(candidates, limit, history, dedup_hours=DEDUP_HOURS):
+    """
+    智能挑选 Top N：
+    1. 优先挑选近 dedup_hours 内未推送过的新面孔，以及虽然推过但再次暴涨 (+800 星或 +45%) 的超级黑马
+    2. 若候选不足 limit，则从剩余最高热候选中平滑补齐，保证每期内容饱满
+    """
+    now_ts = time.time()
+    fresh = []
+    backfill = []
+
+    for repo in candidates:
+        key = repo["name"].lower()
+        prev = (history or {}).get(key)
+        if prev and (now_ts - float(prev.get("ts", 0))) < dedup_hours * 3600:
+            prev_stars = int(prev.get("stars", 0))
+            curr_stars = int(repo.get("stars", 0))
+            delta = curr_stars - prev_stars
+            is_re_surge = delta >= 800 or (prev_stars > 0 and curr_stars >= prev_stars * 1.45)
+            if is_re_surge:
+                repo["surge_tag"] = "持续暴涨"
+                fresh.append(repo)
+            else:
+                backfill.append(repo)
+        else:
+            fresh.append(repo)
+
+    selected = fresh[:limit]
+    if len(selected) < limit:
+        selected.extend(backfill[: limit - len(selected)])
+    return selected
+
+
 # ==============================================================================
-# 爬虫模块 - GitHub Trending + 近7天新发布黑马 + 稳定 README 拉取
+# 爬虫模块 - 收藏热度暴涨榜 + 30天极速上升新星雷达 + 稳定 README 拉取
 # ==============================================================================
 
 class GitHubTrendingCrawler:
@@ -323,13 +405,14 @@ class GitHubTrendingCrawler:
             log(f"补充仓库元信息失败 {full_name}：{str(e)}", "DEBUG")
         return {}
 
-    def fetch_trending(self):
-        """爬取 GitHub Trending 数据"""
-        log("开始爬取 GitHub Trending...")
+    def fetch_trending(self, since=None):
+        """爬取指定周期（daily/weekly）的 GitHub Trending 数据"""
+        target_since = since or self.since
+        log(f"开始爬取 GitHub Trending (since={target_since})...")
 
         for attempt in range(self.max_retries):
             try:
-                params = {"since": self.since}
+                params = {"since": target_since}
                 if self.language:
                     params["language"] = self.language
 
@@ -342,8 +425,8 @@ class GitHubTrendingCrawler:
                 )
                 response.raise_for_status()
 
-                repos = self._parse_html(response.text)
-                log(f"成功爬取 {len(repos)} 个 Trending 仓库")
+                repos = self._parse_html(response.text, since=target_since)
+                log(f"成功爬取 {len(repos)} 个 Trending ({target_since}) 仓库")
                 return repos
 
             except Exception as e:
@@ -353,98 +436,173 @@ class GitHubTrendingCrawler:
                     log(f"等待 {wait_time} 秒后重试...", "INFO")
                     time.sleep(wait_time)
 
-        log("所有爬取尝试均失败", "ERROR")
+        log(f"Trending ({target_since}) 爬取全部失败", "ERROR")
         return []
 
-    def fetch_new_rising_repos(self, exclude_names=None, limit=None):
-        """通过 GitHub Search API 抓取近 N 天刚创建、涨星最快的新项目黑马"""
-        limit = limit or NEW_REPOS_LIMIT
-        exclude_set = {n.lower() for n in (exclude_names or [])}
-        since_date = (beijing_now() - timedelta(days=NEW_REPOS_DAYS)).strftime("%Y-%m-%d")
+    def fetch_hot_surge_repos(self):
+        """
+        融合每日 + 每周 Trending，按「真实今日新增收藏 + 爆发增速 + 周热度」重排，
+        彻底剔除只涨十几颗星的老牌工具，把真正收藏暴涨的项目顶到前面。
+        """
+        daily_repos = self.fetch_trending(since="daily")
+        weekly_repos = self.fetch_trending(since="weekly")
 
+        merged = {}
+        for r in daily_repos:
+            key = r["name"].lower()
+            r["weekly_stars"] = 0
+            merged[key] = r
+
+        for r in weekly_repos:
+            key = r["name"].lower()
+            w_stars = r.get("period_stars", 0)
+            if key in merged:
+                merged[key]["weekly_stars"] = w_stars
+            else:
+                # 仅在周榜出现、但本周收藏暴涨极高的项目（估算日均增量）
+                est_daily = max(1, round(w_stars / 7))
+                r["weekly_stars"] = w_stars
+                r["today_stars"] = est_daily
+                r["formatted_today_stars"] = format_stars(est_daily)
+                r["from_weekly"] = True
+                merged[key] = r
+
+        ranked = list(merged.values())
+        for r in ranked:
+            stars = max(int(r.get("stars", 0)), 1)
+            today = int(r.get("today_stars", 0))
+            weekly = int(r.get("weekly_stars", 0))
+            # 热度暴涨综合分：以今日新增收藏为主，叠加爆发倍率（新星相对涨速）与周热度
+            surge_ratio_bonus = 350.0 * min(1.0, today / max(stars, 250))
+            r["heat_score"] = today * 1.0 + weekly * 0.12 + surge_ratio_bonus
+
+        ranked.sort(key=lambda r: (r["heat_score"], r.get("today_stars", 0), r.get("stars", 0)), reverse=True)
+        # 优先过滤掉今日涨星极低 (<80) 的沉闷老项目；若不够则自动放宽
+        high_heat = [r for r in ranked if r.get("today_stars", 0) >= 80 or r.get("weekly_stars", 0) >= 800]
+        result = high_heat if len(high_heat) >= TRENDING_LIMIT else ranked
+        log(f"热度重排完成：候选 {len(ranked)} 个，高热精选池 {len(result)} 个")
+        return result
+
+    def _search_new_window(self, days, min_stars, per_page=25):
+        """查询近 days 天内新建、收藏达到 min_stars 的非 Fork 仓库"""
+        since_date = (beijing_now() - timedelta(days=days)).strftime("%Y-%m-%d")
         query_parts = [
             f"created:>={since_date}",
-            f"stars:>={NEW_REPOS_MIN_STARS}",
+            f"stars:>={min_stars}",
             "fork:false",
         ]
         if self.language:
             query_parts.append(f"language:{self.language}")
         query = " ".join(query_parts)
 
-        log(f"开始挖掘近 {NEW_REPOS_DAYS} 天新发布飙升仓库（query: {query}）...")
-        try:
-            resp = requests.get(
-                "https://api.github.com/search/repositories",
-                params={"q": query, "sort": "stars", "order": "desc", "per_page": max(limit * 3, 20)},
-                headers=self.api_headers,
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
-            items = resp.json().get("items", [])
+        log(f"挖掘近 {days} 天新星仓库（query: {query}）...")
+        resp = requests.get(
+            "https://api.github.com/search/repositories",
+            params={"q": query, "sort": "stars", "order": "desc", "per_page": per_page},
+            headers=self.api_headers,
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        return resp.json().get("items", [])
 
-            results = []
-            for item in items:
-                full_name = item.get("full_name", "")
-                if not full_name or full_name.lower() in exclude_set:
-                    continue
-                if item.get("archived") or item.get("disabled"):
-                    continue
+    def fetch_new_rising_repos(self, exclude_names=None, limit=None):
+        """
+        双时间窗挖掘「上升最快的新星项目」：
+        - 窗口 1：近 7 天全新发布（>=50 Stars），抢先捕捉刚爆火的黑马
+        - 窗口 2：近 30 天内新发布（>=300 Stars），捕捉持续走高、收藏热度极高的新星
+        叠加防刷星质量过滤（Fork >= 5）并按「日均涨星速度」降序排列。
+        """
+        limit = limit or NEW_REPOS_LIMIT
+        exclude_set = {n.lower() for n in (exclude_names or [])}
 
-                stars = int(item.get("stargazers_count", 0))
-                forks = int(item.get("forks_count", 0))
-                created_at = item.get("created_at", "")
-                # 估算日均涨星
-                avg_daily = stars
-                try:
-                    dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-                    age_days = max(1, (datetime.now(timezone.utc) - dt).days or 1)
-                    avg_daily = max(1, round(stars / age_days))
-                except Exception:
-                    pass
+        raw_items = {}
+        windows = [
+            (FRESH_REPOS_DAYS, FRESH_REPOS_MIN_STARS, 25),
+            (NEW_REPOS_DAYS, NEW_REPOS_MIN_STARS, 25),
+        ]
+        for days, min_stars, per_page in windows:
+            try:
+                for item in self._search_new_window(days, min_stars, per_page=per_page):
+                    full_name = item.get("full_name", "")
+                    if full_name:
+                        raw_items[full_name.lower()] = item
+            except Exception as e:
+                log(f"挖掘近 {days} 天新星失败：{str(e)}", "WARNING")
 
-                results.append({
-                    "name": full_name,
-                    "author": (item.get("owner") or {}).get("login", ""),
-                    "project_name": item.get("name", ""),
-                    "url": item.get("html_url", f"https://github.com/{full_name}"),
-                    "description": item.get("description") or "",
-                    "language": item.get("language") or "Other",
-                    "stars": stars,
-                    "forks": forks,
-                    "today_stars": avg_daily,
-                    "formatted_stars": format_stars(stars),
-                    "formatted_forks": format_stars(forks),
-                    "formatted_today_stars": format_stars(avg_daily),
-                    "created_at": created_at,
-                    "created_label": days_ago_label(created_at),
-                    "topics": (item.get("topics") or [])[:5],
-                    "is_new_release": True,
-                })
-                if len(results) >= limit:
-                    break
-
-            log(f"成功挖掘 {len(results)} 个近 {NEW_REPOS_DAYS} 天新发布黑马仓库")
-            return results
-
-        except Exception as e:
-            log(f"挖掘新发布仓库失败（将仅推送 Trending 榜）：{str(e)}", "WARNING")
+        if not raw_items:
             return []
 
-    def _parse_html(self, html):
+        now_utc = datetime.now(timezone.utc)
+        candidates = []
+        for item in raw_items.values():
+            full_name = item.get("full_name", "")
+            if not full_name or full_name.lower() in exclude_set:
+                continue
+            if item.get("archived") or item.get("disabled"):
+                continue
+
+            stars = int(item.get("stargazers_count", 0))
+            forks = int(item.get("forks_count", 0))
+            desc = (item.get("description") or "").strip()
+
+            # 轻量防刷星/空壳过滤：要求有一定真实社区 Fork 或极高收藏
+            if forks < MIN_FORKS_QUALITY and stars < 500:
+                continue
+            if not desc and stars < 300:
+                continue
+
+            created_at = item.get("created_at", "")
+            age_days_float = 1.0
+            try:
+                dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+                age_hours = max(24.0, (now_utc - dt).total_seconds() / 3600.0)
+                age_days_float = age_hours / 24.0
+            except Exception:
+                pass
+
+            avg_daily = max(1, round(stars / age_days_float))
+            # 综合上升速度分：日均涨星为主 + 总收藏热度加权
+            velocity_score = avg_daily * 1.0 + stars * 0.08
+
+            candidates.append({
+                "name": full_name,
+                "author": (item.get("owner") or {}).get("login", ""),
+                "project_name": item.get("name", ""),
+                "url": item.get("html_url", f"https://github.com/{full_name}"),
+                "description": desc,
+                "language": item.get("language") or "Other",
+                "stars": stars,
+                "forks": forks,
+                "today_stars": avg_daily,
+                "velocity_score": velocity_score,
+                "formatted_stars": format_stars(stars),
+                "formatted_forks": format_stars(forks),
+                "formatted_today_stars": format_stars(avg_daily),
+                "created_at": created_at,
+                "created_label": days_ago_label(created_at),
+                "topics": (item.get("topics") or [])[:5],
+                "is_new_release": True,
+            })
+
+        candidates.sort(key=lambda r: (r["velocity_score"], r["today_stars"], r["stars"]), reverse=True)
+        log(f"双时间窗共筛选出 {len(candidates)} 个高质量上升新星候选")
+        return candidates[: max(limit * 3, 15)]
+
+    def _parse_html(self, html, since="daily"):
         """解析 HTML 提取仓库信息"""
         soup = BeautifulSoup(html, "lxml")
         repos = []
 
         for article in soup.find_all("article", class_="Box-row"):
             try:
-                repo = self._extract_repo_info(article)
+                repo = self._extract_repo_info(article, since=since)
                 if repo:
                     repos.append(repo)
             except Exception as e:
                 log(f"解析仓库信息失败：{str(e)}", "WARNING")
         return repos
 
-    def _extract_repo_info(self, article):
+    def _extract_repo_info(self, article, since="daily"):
         """提取单个仓库的信息"""
         title_element = article.find("h2", class_="h3")
         if not title_element:
@@ -472,12 +630,14 @@ class GitHubTrendingCrawler:
         forks = format_number(forks_element.get_text()) if forks_element else 0
 
         today_stars_element = article.find("span", class_="d-inline-block float-sm-right")
-        today_stars = 0
+        period_stars = 0
         if today_stars_element:
             txt = today_stars_element.get_text().strip()
             m = re.search(r"([\d,]+)\s+stars", txt)
             if m:
-                today_stars = format_number(m.group(1))
+                period_stars = format_number(m.group(1))
+
+        today_stars = period_stars if since == "daily" else max(1, round(period_stars / 7))
 
         return {
             "name": repo_name,
@@ -489,6 +649,8 @@ class GitHubTrendingCrawler:
             "stars": stars,
             "forks": forks,
             "today_stars": today_stars,
+            "period_stars": period_stars,
+            "weekly_stars": period_stars if since == "weekly" else 0,
             "formatted_stars": format_stars(stars),
             "formatted_forks": format_stars(forks),
             "formatted_today_stars": format_stars(today_stars),
@@ -895,13 +1057,13 @@ class AgentSkillsBeautifier:
                 "schema": "2.0",
                 "config": {"wide_screen_mode": True, "enable_forward": True},
                 "header": {
-                    "title": {"tag": "plain_text", "content": f"GitHub 开源{meta['label']} · 今日飙升榜"},
-                    "subtitle": {"tag": "plain_text", "content": f"{now.strftime('%Y-%m-%d %H:%M')} · 每天早晚自动推送"},
+                    "title": {"tag": "plain_text", "content": f"GitHub 开源{meta['label']} · 收藏热度暴涨榜"},
+                    "subtitle": {"tag": "plain_text", "content": f"{now.strftime('%Y-%m-%d %H:%M')} · 按今日新增收藏与热度实打实重排"},
                     "template": meta["trending_color"],
                     "text_tag_list": [{
                         "tag": "text_tag",
-                        "text": {"tag": "plain_text", "content": f"Top {len(trending_repos)}"},
-                        "color": "blue",
+                        "text": {"tag": "plain_text", "content": f"高热 Top {len(trending_repos)}"},
+                        "color": "orange",
                     }],
                 },
                 "body": {
@@ -924,8 +1086,8 @@ class AgentSkillsBeautifier:
             {
                 "tag": "markdown",
                 "content": (
-                    f"<font color='grey'>筛选范围：近 {NEW_REPOS_DAYS} 天（{since_date} 至今）全新创建、"
-                    f"已排除与主榜重复的仓库，按 Star 涨势精选 Top {len(new_repos)}。</font>"
+                    f"<font color='grey'>双窗口挖掘近 {FRESH_REPOS_DAYS} 天黑马 + 近 {NEW_REPOS_DAYS} 天爆火新星，"
+                    f"过滤低互动空壳、48 小时智能去重，按日均涨星速度精选 Top {len(new_repos)}。</font>"
                 ),
             },
             {"tag": "hr"},
@@ -949,8 +1111,8 @@ class AgentSkillsBeautifier:
                 "schema": "2.0",
                 "config": {"wide_screen_mode": True, "enable_forward": True},
                 "header": {
-                    "title": {"tag": "plain_text", "content": f"GitHub 开源{meta['label']} · 近 {NEW_REPOS_DAYS} 天新发布"},
-                    "subtitle": {"tag": "plain_text", "content": "抢先捕捉刚刚发布、涨星最猛的早期新项目"},
+                    "title": {"tag": "plain_text", "content": f"GitHub 开源{meta['label']} · 极速上升新星榜"},
+                    "subtitle": {"tag": "plain_text", "content": f"近 {NEW_REPOS_DAYS} 天内新发布 · 按日均涨星速度精选"},
                     "template": meta["new_color"],
                     "text_tag_list": [{
                         "tag": "text_tag",
@@ -982,10 +1144,16 @@ class AgentSkillsBeautifier:
         tag_color = self._tag_color(category)
 
         # 第一行：排名 + 仓库直达链接 + 原生彩色胶囊标签（全宽展示，绝不挤压）
+        surge_badge = ""
+        if repo.get("surge_tag"):
+            surge_badge = f" <text_tag color='red'>{repo['surge_tag']}</text_tag>"
+        elif not is_new_section and repo.get("today_stars", 0) >= 800:
+            surge_badge = " <text_tag color='red'>今日爆火</text_tag>"
+
         title_line = (
             f"<font color='{rank_color}'>**{rank_str}**</font>  "
             f"**[{repo['name']}]({repo['url']})**  "
-            f"<text_tag color='{tag_color}'>{category}</text_tag>"
+            f"<text_tag color='{tag_color}'>{category}</text_tag>{surge_badge}"
         )
 
         # 第二行：极简一行指标（确保手机单行展示不折行）
@@ -997,9 +1165,11 @@ class AgentSkillsBeautifier:
         if is_new_section:
             primary_stats.append(f"<font color='green'>**+{repo['formatted_today_stars']}/日**</font>")
             if short_age:
-                secondary_stats.append(f"<font color='grey'>{short_age}</font>")
+                secondary_stats.append(f"<font color='orange'>{short_age}</font>")
         else:
-            if repo.get("today_stars", 0) > 0:
+            if repo.get("from_weekly"):
+                primary_stats.append(f"<font color='green'>**+{format_stars(repo.get('weekly_stars', 0))} 本周**</font>")
+            elif repo.get("today_stars", 0) > 0:
                 primary_stats.append(f"<font color='green'>**+{repo['formatted_today_stars']} 今日**</font>")
             # 仅对 30 天内的新项目展示新发布标识，避免出现“854天前发布”挤爆手机屏
             if age_days is not None and age_days <= 30 and short_age:
@@ -1219,27 +1389,29 @@ def main():
 
     try:
         crawler = GitHubTrendingCrawler()
+        history = load_push_history()
 
-        # 1. 爬取今日 GitHub Trending 飙升榜
-        trending_raw = crawler.fetch_trending()
-        if not trending_raw:
+        # 1. 抓取今日 + 本周 GitHub Trending 并按「今日新增收藏 + 爆发热度」重排，叠加 48h 智能去重
+        hot_candidates = crawler.fetch_hot_surge_repos()
+        if not hot_candidates:
             log("未获取到 Trending 仓库数据，程序终止", "ERROR")
             sys.exit(1)
 
-        trending_slice = trending_raw[:TRENDING_LIMIT]
+        trending_slice = select_with_dedup(hot_candidates, TRENDING_LIMIT, history)
 
-        # 2. 挖掘近 7 天新发布的潜力黑马仓库（自动去重）
-        new_repos_raw = crawler.fetch_new_rising_repos(
+        # 2. 双窗口挖掘近 7 天黑马 + 近 30 天极速上升新星（排除主榜重复 + 48h 智能去重）
+        new_candidates = crawler.fetch_new_rising_repos(
             exclude_names=[r["name"] for r in trending_slice],
             limit=NEW_REPOS_LIMIT,
         )
+        new_repos_slice = select_with_dedup(new_candidates, NEW_REPOS_LIMIT, history)
 
         # 3. AI 深度分析（支持主模型余额不足自动切换免费模型）
         summarizer = SiliconFlowSummarizer()
         analyzed_trending = summarizer.analyze_repos(trending_slice, limit=TRENDING_LIMIT, crawler=crawler)
         analyzed_new = (
-            summarizer.analyze_repos(new_repos_raw, limit=NEW_REPOS_LIMIT, crawler=crawler)
-            if new_repos_raw
+            summarizer.analyze_repos(new_repos_slice, limit=NEW_REPOS_LIMIT, crawler=crawler)
+            if new_repos_slice
             else []
         )
 
@@ -1265,6 +1437,7 @@ def main():
         success = notifier.send_cards(cards)
 
         if success:
+            save_push_history(history, analyzed_trending + analyzed_new)
             log("=" * 60)
             log(f"✅ GitHub 开源{meta['label']}推送成功！（共发送 {len(cards)} 张卡片）")
             log("=" * 60)

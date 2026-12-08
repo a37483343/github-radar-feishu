@@ -144,6 +144,25 @@ class FeishuNotifierTests(unittest.TestCase):
             self.assertEqual(create_mock.call_count, 2)
             self.assertEqual(result["one_liner"], "测试")
 
+    def test_dedup_skips_recent_unless_re_surged_and_backfills(self):
+        now = bot.time.time()
+        history = {
+            "old/stable": {"ts": now - 3600, "stars": 1000},
+            "old/resurge": {"ts": now - 3600, "stars": 1000},
+        }
+        candidates = [
+            {"name": "old/stable", "stars": 1050},
+            {"name": "old/resurge", "stars": 2000},
+            {"name": "new/star", "stars": 600},
+        ]
+        picked = bot.select_with_dedup(candidates, limit=2, history=history, dedup_hours=48)
+        self.assertEqual([r["name"] for r in picked], ["old/resurge", "new/star"])
+        self.assertEqual(picked[0].get("surge_tag"), "持续暴涨")
+
+        # 若需要 3 个则自动用被跳过项补齐
+        picked_all = bot.select_with_dedup(candidates, limit=3, history=history, dedup_hours=48)
+        self.assertEqual(len(picked_all), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
